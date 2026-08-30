@@ -1,0 +1,7 @@
+14:27:10 Loading model (38759623 bytes, CPU EP)…
+14:27:10 InferenceEngine loaded: input=actual_input_1 output=output1 labels=1599 nnapi=false
+14:27:10 Model loaded (1599 labels, CPU EP, 287 ms)
+14:27:10 Available cameras: 2
+14:27:10 Camera initialized: 1 (CameraLensDirection.front)
+14:27:18 Frame geometry: 720x480 Y(stride 768, 368592B, px 1) U(stride 768, 184271B, px 2) V(stride 768, 184271B)
+14:27:53 Gesture accepted: "звать" (confidence 0.64)
