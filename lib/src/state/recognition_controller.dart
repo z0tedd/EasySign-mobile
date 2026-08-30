@@ -3,9 +3,11 @@ import 'dart:async';
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 import '../inference/gesture_result.dart';
 import '../inference/inference_engine.dart';
+import '../log/app_log.dart';
 import '../pipeline/frame_converter.dart';
 import '../pipeline/frame_ring_buffer.dart';
 
@@ -31,6 +33,7 @@ class RecognitionController extends ChangeNotifier {
 
   CameraController? _camera;
   bool _cameraBusy = false;
+  String? _cameraError;
   bool _recognitionActive = false;
   bool _inferenceInFlight = false;
   CameraLensDirection _lensDirection = CameraLensDirection.front;
@@ -57,6 +60,10 @@ class RecognitionController extends ChangeNotifier {
   bool get cameraBusy => _cameraBusy;
   bool get cameraReady => _camera?.value.isInitialized ?? false;
   CameraController? get camera => _camera;
+
+  /// Human-readable camera failure (permission denied, init crash, no
+  /// cameras). Null when the camera is fine or still starting.
+  String? get cameraError => _cameraError;
   bool get recognitionActive => _recognitionActive;
   CameraLensDirection get lensDirection => _lensDirection;
 
@@ -82,16 +89,53 @@ class RecognitionController extends ChangeNotifier {
     _modelLoading = true;
     _modelError = null;
     notifyListeners();
+    final sw = Stopwatch()..start();
+    var loaded = false;
+    var onNnapi = false;
     try {
-      await _engine.load(useNnapi: useNnapi);
-      _nnapi = useNnapi;
+      try {
+        await _engine.load(useNnapi: useNnapi);
+        loaded = true;
+        onNnapi = useNnapi;
+      } catch (e) {
+        if (useNnapi) {
+          // The S3D model is all 3-D convolutions; ORT 1.15.1's NNAPI EP
+          // cannot express most of it and the native graph build can fail
+          // (ORT_NOT_IMPLEMENTED, "model_builder.cc"). Fall back to CPU so
+          // the app stays usable, and keep the raw error in the log.
+          AppLog.instance.log('NNAPI EP load failed, falling back to CPU: $e');
+          try {
+            await _engine.load(useNnapi: false);
+            loaded = true;
+          } catch (e2) {
+            AppLog.instance.log('CPU EP load also failed: $e2');
+          }
+        } else {
+          rethrow;
+        }
+      }
     } catch (e) {
-      _modelError = '$e';
-      debugPrint('Model load failed: $e');
-    } finally {
-      _modelLoading = false;
-      notifyListeners();
+      _modelError = _friendlyModelError(e);
+      AppLog.instance.log('Model load failed: $e');
     }
+    sw.stop();
+    _nnapi = onNnapi;
+    if (loaded) {
+      AppLog.instance.log('Model loaded (${_engine.labelCount} labels, '
+          '${onNnapi ? 'NNAPI' : 'CPU'} EP, '
+          '${sw.elapsedMilliseconds} ms)');
+    }
+    _modelLoading = false;
+    notifyListeners();
+  }
+
+  /// Short chip-facing text; the full raw error goes to the app log.
+  String _friendlyModelError(Object e) {
+    final s = '$e';
+    if (s.contains('model_builder.cc') || s.contains('code=1')) {
+      return 'Model failed on NNAPI. See Settings → Logs.';
+    }
+    return 'Model load failed. See Settings → Logs.';
   }
 
   /// Reloads the engine with the opposite execution provider (benchmark).
@@ -111,14 +155,36 @@ class RecognitionController extends ChangeNotifier {
   Future<void> startCamera() async {
     if (_cameraBusy) return;
     _cameraBusy = true;
+    _cameraError = null;
     notifyListeners();
     try {
+      // Explicit CAMERA permission before enumeration: CameraX lists
+      // cameras via CameraManager.getCameraIdList(), which throws
+      // SecurityException until the permission is granted. The camera
+      // plugin only asks for it inside CameraController.initialize(),
+      // which is unreachable before enumeration succeeds — on a fresh
+      // install the app would spin on "Starting camera…" forever.
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        var status = await Permission.camera.status;
+        if (!status.isGranted) {
+          status = await Permission.camera.request();
+          AppLog.instance.log('Camera permission: ${status.name}');
+          if (!status.isGranted) {
+            _cameraError = status.isPermanentlyDenied
+                ? 'Camera permission denied — enable it in system settings'
+                : 'Camera permission denied';
+            return;
+          }
+        }
+      }
+
       await _camera?.dispose();
       _camera = null;
 
       final cameras = await availableCameras();
+      AppLog.instance.log('Available cameras: ${cameras.length}');
       if (cameras.isEmpty) {
-        _modelError = 'No cameras found';
+        _cameraError = 'No cameras found';
         return;
       }
       final description = cameras.firstWhere(
@@ -136,11 +202,17 @@ class RecognitionController extends ChangeNotifier {
       );
       _camera = controller;
       await controller.initialize();
+      AppLog.instance.log(
+          'Camera initialized: ${description.name} (${description.lensDirection})');
       if (_recognitionActive) {
         await _startImageStream();
       }
+    } on CameraException catch (e) {
+      AppLog.instance.log('Camera init failed: code=${e.code} ${e.description}');
+      _cameraError = 'Camera init failed: ${e.description ?? e.code}';
     } catch (e) {
-      debugPrint('Camera init failed: $e');
+      AppLog.instance.log('Camera init failed: $e');
+      _cameraError = 'Camera init failed: $e';
     } finally {
       _cameraBusy = false;
       notifyListeners();
@@ -178,15 +250,27 @@ class RecognitionController extends ChangeNotifier {
     notifyListeners();
   }
 
+  // Throttled frame-conversion failure logging (one per second + repeat
+  // count) so a systematic format mismatch doesn't flood the log.
+  DateTime? _lastConvFailLog;
+  int _convFailCount = 0;
+
   void _onImageAvailable(CameraImage image) {
     if (!_recognitionActive) return;
     Uint8List frame;
     try {
       frame = FrameConverter.yuv420ToRgb(image);
     } catch (e) {
-      debugPrint('Frame conversion failed: $e');
+      _convFailCount++;
+      final now = DateTime.now();
+      if (_lastConvFailLog == null ||
+          now.difference(_lastConvFailLog!) >= const Duration(seconds: 1)) {
+        _lastConvFailLog = now;
+        AppLog.instance.log('Frame conversion failed ($_convFailCount in a row): $e');
+      }
       return;
     }
+    _convFailCount = 0;
     _buffer.add(frame);
     if (_buffer.isFull && !_inferenceInFlight) {
       unawaited(_runInference());
@@ -203,7 +287,7 @@ class RecognitionController extends ChangeNotifier {
       result = await _engine.predict(frames);
     } catch (e) {
       error = '$e';
-      debugPrint('Inference failed: $e');
+      AppLog.instance.log('Inference failed: $e');
     }
     sw.stop();
     _inferenceInFlight = false;
@@ -240,6 +324,8 @@ class RecognitionController extends ChangeNotifier {
     if (_recent.length > _maxRecent) _recent.removeAt(0);
     _transcript =
         _transcript.isEmpty ? label : '$_transcript $label';
+    AppLog.instance.log('Gesture accepted: "$label" '
+        '(confidence ${result.confidence.toStringAsFixed(2)})');
   }
 
   /// Clears transcript + recent gestures (keeps the camera running).
@@ -260,7 +346,7 @@ class RecognitionController extends ChangeNotifier {
         }
         await controller.dispose();
       } catch (e) {
-        debugPrint('Camera dispose failed: $e');
+        AppLog.instance.log('Camera dispose failed: $e');
       }
     }
     await _engine.dispose();

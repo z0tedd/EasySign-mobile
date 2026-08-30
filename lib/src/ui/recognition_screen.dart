@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../state/recognition_controller.dart';
+import 'settings_sheet.dart';
 
 /// Full-screen camera preview with recognition overlays and controls.
 class RecognitionScreen extends StatefulWidget {
@@ -38,6 +39,7 @@ class _RecognitionScreenState extends State<RecognitionScreen> {
         child: Stack(
           children: [
             _buildPreview(controller),
+            _buildCameraErrorOverlay(controller),
             _buildTopBar(controller),
             _buildGestureOverlay(controller),
             _buildBottomArea(controller),
@@ -63,16 +65,19 @@ class _RecognitionScreenState extends State<RecognitionScreen> {
         ),
       );
     }
+    // CameraPreview sizes itself to the largest aspect-correct box that fits
+    // the constraints (letterboxed). Do NOT wrap it in FittedBox: RenderFittedBox
+    // lays its child out with tight 0x0 constraints, which collapses the
+    // platform view to 0x0 and leaves a black preview.
     final preview = CameraPreview(camera);
     // Mirror the front camera so it behaves like a mirror.
-    final fitted = FittedBox(fit: BoxFit.cover, child: preview);
     if (controller.lensDirection == CameraLensDirection.front) {
       return Transform.flip(
         flipX: true,
-        child: fitted,
+        child: preview,
       );
     }
-    return fitted;
+    return preview;
   }
 
   Widget _buildTopBar(RecognitionController controller) {
@@ -94,7 +99,51 @@ class _RecognitionScreenState extends State<RecognitionScreen> {
                 ? null
                 : () => context.read<RecognitionController>().switchCamera(),
           ),
+          IconButton.filledTonal(
+            tooltip: 'Settings & logs',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: () => showSettingsSheet(context),
+          ),
         ],
+      ),
+    );
+  }
+
+  /// Centered error card with a retry action, shown when the camera failed
+  /// (permission denied, init crash, no cameras).
+  Widget _buildCameraErrorOverlay(RecognitionController controller) {
+    if (controller.cameraError == null ||
+        controller.cameraReady ||
+        controller.cameraBusy) {
+      return const SizedBox.shrink();
+    }
+    return Center(
+      child: Material(
+        color: Colors.black.withValues(alpha: 0.6),
+        borderRadius: BorderRadius.circular(16),
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.videocam_off_outlined,
+                  color: Colors.white70, size: 32),
+              const SizedBox(height: 10),
+              Text(
+                controller.cameraError!,
+                style: const TextStyle(color: Colors.white, fontSize: 15),
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: () =>
+                    context.read<RecognitionController>().startCamera(),
+                icon: const Icon(Icons.refresh, size: 18),
+                label: const Text('Retry'),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

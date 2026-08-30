@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:onnxruntime/onnxruntime.dart';
 
+import '../log/app_log.dart';
 import 'gesture_result.dart';
 import 'label_map.dart';
 import 'predict.dart';
@@ -43,7 +44,8 @@ class InferenceEngine {
 
   bool get isLoaded => _session != null;
 
-  /// Number of labels loaded (1598 in the current model).
+  /// Number of labels loaded (1599 for the current model: indices 0..1598,
+  /// matching the 1599-class head in S3D.onnx).
   int get labelCount => _labels.length;
 
   /// The input/output tensor names, read from the session at runtime
@@ -80,17 +82,29 @@ class InferenceEngine {
     final modelData = await rootBundle.load(modelAsset);
     final modelBuffer = modelData.buffer.asUint8List(
         modelData.offsetInBytes, modelData.lengthInBytes);
-    final session = OrtSession.fromBuffer(modelBuffer, options);
+    AppLog.instance.log('Loading model (${modelBuffer.lengthInBytes} bytes, '
+        '${wantNnapi ? 'NNAPI' : 'CPU'} EP)…');
+
+    // CreateSessionFromArray copies what it needs from the options object,
+    // so options stays app-owned and must be released on a failed build.
+    _options = options;
+    final OrtSession session;
+    try {
+      session = OrtSession.fromBuffer(modelBuffer, options);
+    } catch (e) {
+      options.release();
+      _options = null;
+      rethrow;
+    }
 
     _session = session;
-    _options = options;
     _inputName = session.inputNames.first;
     _outputName = session.outputNames.first;
 
     final labelText = await rootBundle.loadString(labelsAsset);
     _labels = LabelMap.parse(labelText);
 
-    debugPrint('InferenceEngine loaded: input=$_inputName '
+    AppLog.instance.log('InferenceEngine loaded: input=$_inputName '
         'output=$_outputName labels=${_labels.length} nnapi=$wantNnapi');
   }
 
@@ -120,9 +134,12 @@ class InferenceEngine {
     }
 
     final tensor = _buildInputTensor(frames);
+    // RunOptions is app-owned; release it after each window (it wraps a
+    // native allocation that would otherwise leak once per inference).
+    final runOptions = OrtRunOptions();
     try {
       final outputs = await session.runAsync(
-        OrtRunOptions(),
+        runOptions,
         {inputName: tensor},
       );
       final first = outputs?[0];
@@ -134,6 +151,7 @@ class InferenceEngine {
       return decide(logits, _labels, threshold: threshold);
     } finally {
       tensor.release();
+      runOptions.release();
     }
   }
 

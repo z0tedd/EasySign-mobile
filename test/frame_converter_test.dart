@@ -143,5 +143,130 @@ void main() {
         expect(rgb[i], inInclusiveRange(14, 18), reason: 'byte $i');
       }
     });
+
+    // Generic builder with explicit per-plane strides and buffer lengths so
+    // device-broken geometries (stride/buffer mismatch) can be modeled.
+    CameraImage imageWithPlanes({
+      required int width,
+      required int height,
+      required List<Uint8List> planes,
+      required List<int> strides,
+      List<int?> pixelsPerPlane = const [1, 2, 2],
+    }) {
+      return CameraImage.fromPlatformInterface(
+        CameraImageData(
+          format: const CameraImageFormat(ImageFormatGroup.yuv420, raw: 35),
+          planes: List<CameraImagePlane>.generate(
+            3,
+            (int i) => CameraImagePlane(
+              bytes: planes[i],
+              bytesPerRow: strides[i],
+              bytesPerPixel: pixelsPerPlane[i],
+            ),
+          ),
+          width: width,
+          height: height,
+        ),
+      );
+    }
+
+    Uint8List filled(int length, int value) =>
+        Uint8List.fromList(List<int>.filled(length, value & 0xFF));
+
+    test('NV21 with padded stride but tight buffer does not crash', () {
+      // Buffer tightly packed (stride == width) while the device reports a
+      // padded rowStride: naive r*stride+c indexes past the buffer end.
+      final w = 1280;
+      final h = 720;
+      final img = imageWithPlanes(
+        width: w,
+        height: h,
+        planes: [
+          filled(w * h, 128),
+          filled(w * (h ~/ 2), 128),
+          filled(w * (h ~/ 2), 128),
+        ],
+        strides: const [1288, 1288, 1288],
+      );
+      final rgb = FrameConverter.yuv420ToRgb(img);
+      expect(rgb.length, 224 * 224 * 3);
+      expect(rgb[0], 128);
+    });
+
+    test('Pixel 8 Pro geometry (184271-byte chroma) does not crash', () {
+      // Replicates the on-device failure: a 1280x720 frame whose chroma
+      // buffers are 184271 bytes (not the 460800 expected for 1280x360)
+      // with rowStride 1280. Old code threw
+      //   RangeError (length): Not in inclusive range 0..184270: 184271
+      // on every frame.
+      final w = 1280;
+      final h = 720;
+      final img = imageWithPlanes(
+        width: w,
+        height: h,
+        planes: [
+          filled(w * h, 128),
+          filled(184271, 128),
+          filled(184271, 128),
+        ],
+        strides: [w, w, w],
+      );
+      final rgb = FrameConverter.yuv420ToRgb(img);
+      expect(rgb.length, 224 * 224 * 3);
+      expect(rgb[0], 128);
+      expect(rgb[1], 128);
+      expect(rgb[2], 128);
+    });
+
+    test('short Y plane (stride overshoots buffer) does not crash', () {
+      final w = 720;
+      final h = 1280;
+      // Y buffer holds ~256 stride rows instead of the 1280 rows the
+      // nominal size implies (184320-49 bytes, the other observed shape).
+      final img = imageWithPlanes(
+        width: w,
+        height: h,
+        planes: [
+          filled(720 * 256 - 49, 128),
+          filled(w * (h ~/ 2), 128),
+          filled(w * (h ~/ 2), 128),
+        ],
+        strides: [w, w, w],
+      );
+      final rgb = FrameConverter.yuv420ToRgb(img);
+      expect(rgb.length, 224 * 224 * 3);
+    });
+
+    test('throws ArgumentError when fewer than 3 planes', () {
+      final img = CameraImage.fromPlatformInterface(
+        CameraImageData(
+          format: const CameraImageFormat(ImageFormatGroup.yuv420, raw: 35),
+          planes: [
+            CameraImagePlane(bytes: Uint8List(0), bytesPerRow: 0),
+            CameraImagePlane(bytes: Uint8List(0), bytesPerRow: 0),
+          ],
+          width: 4,
+          height: 4,
+        ),
+      );
+      expect(() => FrameConverter.yuv420ToRgb(img), throwsArgumentError);
+    });
+
+    test('throws ArgumentError on unsupported Y pixelStride', () {
+      final w = 16;
+      final h = 16;
+      final img = imageWithPlanes(
+        width: w,
+        height: h,
+        planes: [
+          filled(w * h, 128),
+          filled(w * (h ~/ 2), 128),
+          filled(w * (h ~/ 2), 128),
+        ],
+        strides: [w, w, w],
+        pixelsPerPlane: const [2, 2, 2], // Y pixelStride 2 -> unsupported.
+      );
+      expect(() => FrameConverter.yuv420ToRgb(img), throwsArgumentError);
+    });
   });
 }

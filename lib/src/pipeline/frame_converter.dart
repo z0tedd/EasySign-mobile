@@ -2,6 +2,8 @@ import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
 
+import '../log/app_log.dart';
+
 /// Converts camera YUV_420_888 frames to 224x224 RGB (BT.601) in a single
 /// pass with bilinear downsampling.
 ///
@@ -11,6 +13,11 @@ import 'package:camera/camera.dart';
 class FrameConverter {
   static const int outputSize = 224;
 
+  /// Geometry string of the last layout that was logged, so the geometry is
+  /// logged once per unique layout (front/back cameras may differ) instead
+  /// of once per frame.
+  static String? _loggedGeometry;
+
   /// Converts [image] (expected format group `yuv420`) to an RGB888 buffer
   /// of [outputSize]x[outputSize], row-major, 3 bytes per pixel.
   ///
@@ -18,6 +25,15 @@ class FrameConverter {
   ///  - semi-planar NV21 (pixelStride 2, interleaved VU — the layout the
   ///    camera plugin documents as "NV21-compatible")
   ///  - planar I420 (pixelStride 1 per chroma plane)
+  ///
+  /// Device compatibility: some devices deliver plane buffers whose length
+  /// does not match `bytesPerRow * rows` (observed on Pixel 8 Pro: a plane
+  /// of 184271 bytes for a 1280x720 frame, `RangeError (length)` on every
+  /// frame). To stay robust, every sampler clamps its index to the actual
+  /// buffer bounds and the bilinear coordinate space is limited to the rows
+  /// the buffer actually contains (worst case: bottom rows stretch instead
+  /// of crashing). The layout is logged once per unique geometry so the
+  /// exact device layout can be inspected from the in-app log window.
   static Uint8List yuv420ToRgb(CameraImage image) {
     if (image.planes.length < 3) {
       throw ArgumentError('expected 3 planes (YUV_420_888), '
@@ -42,17 +58,51 @@ class FrameConverter {
     final vBytes = vPlane.bytes;
     final vRowStride = vPlane.bytesPerRow;
 
-    // Per-channel pixel samplers at integer (row, col).
+    _logGeometryIfNeeded(
+      image,
+      yRowStride: yRowStride,
+      uRowStride: uRowStride,
+      vRowStride: vRowStride,
+    );
+
+    // Rows actually present in each buffer (guards against devices whose
+    // reported stride overshoots the delivered buffer).
+    final yMaxRow = _effectiveMaxRow(yBytes.length, yRowStride, srcH - 1);
+    final uMaxRow = _effectiveMaxRow(uBytes.length, uRowStride, srcH ~/ 2 - 1);
+    final vMaxRow = _effectiveMaxRow(vBytes.length, vRowStride, srcH ~/ 2 - 1);
+
+    // Per-channel pixel samplers at integer (row, col), index-clamped so a
+    // stride/buffer mismatch can never throw a RangeError.
+    final yLast = yBytes.length - 1;
+    final uLast = uBytes.length - 1;
+    final vLast = vBytes.length - 1;
+    late final int Function(int row, int col) sampleY;
     late final int Function(int row, int col) sampleU;
     late final int Function(int row, int col) sampleV;
+    sampleY = (int r, int c) {
+      final i = r * yRowStride + c;
+      return yBytes[i < 0 ? 0 : (i > yLast ? yLast : i)];
+    };
     if (semiPlanar) {
       // NV21: each 2-byte pair is [V, U].
-      sampleU = (int r, int c) => uBytes[r * uRowStride + c * 2 + 1];
-      sampleV = (int r, int c) => vBytes[r * vRowStride + c * 2];
+      sampleU = (int r, int c) {
+        final i = r * uRowStride + c * 2 + 1;
+        return uBytes[i < 0 ? 0 : (i > uLast ? uLast : i)];
+      };
+      sampleV = (int r, int c) {
+        final i = r * vRowStride + c * 2;
+        return vBytes[i < 0 ? 0 : (i > vLast ? vLast : i)];
+      };
     } else {
       // Planar I420.
-      sampleU = (int r, int c) => uBytes[r * uRowStride + c];
-      sampleV = (int r, int c) => vBytes[r * vRowStride + c];
+      sampleU = (int r, int c) {
+        final i = r * uRowStride + c;
+        return uBytes[i < 0 ? 0 : (i > uLast ? uLast : i)];
+      };
+      sampleV = (int r, int c) {
+        final i = r * vRowStride + c;
+        return vBytes[i < 0 ? 0 : (i > vLast ? vLast : i)];
+      };
     }
 
     final out = Uint8List(outputSize * outputSize * 3);
@@ -70,15 +120,9 @@ class FrameConverter {
         final fx = (ox + 0.5) * scaleX - 0.5;
         final fcx = fx / 2;
 
-        final y = _bilinear(
-          (int r, int c) => yBytes[r * yRowStride + c],
-          fy,
-          fx,
-          srcH - 1,
-          srcW - 1,
-        );
-        final u = _bilinear(sampleU, fcy, fcx, (srcH ~/ 2) - 1, (srcW ~/ 2) - 1);
-        final v = _bilinear(sampleV, fcy, fcx, (srcH ~/ 2) - 1, (srcW ~/ 2) - 1);
+        final y = _bilinear(sampleY, fy, fx, yMaxRow, srcW - 1);
+        final u = _bilinear(sampleU, fcy, fcx, uMaxRow, (srcW ~/ 2) - 1);
+        final v = _bilinear(sampleV, fcy, fcx, vMaxRow, (srcW ~/ 2) - 1);
 
         // BT.601 YUV -> RGB (matches cv2.cvtColor COLOR_YUV2RGB for 8-bit).
         final r = y + 1.402 * (v - 128.0);
@@ -92,6 +136,32 @@ class FrameConverter {
       }
     }
     return out;
+  }
+
+  /// Largest row index whose first byte is inside a buffer of [length] with
+  /// the given [rowStride], capped at [maxRow] (the nominal plane rows-1).
+  static int _effectiveMaxRow(int length, int rowStride, int maxRow) {
+    if (rowStride <= 0 || length <= 0) return maxRow < 0 ? 0 : maxRow;
+    final r = (length - 1) ~/ rowStride;
+    return r < maxRow ? r : maxRow;
+  }
+
+  /// Logs the plane geometry once per unique layout. Cheap enough to run on
+  /// every frame (a handful of int reads + a string compare).
+  static void _logGeometryIfNeeded(
+    CameraImage image, {
+    required int yRowStride,
+    required int uRowStride,
+    required int vRowStride,
+  }) {
+    final planes = image.planes;
+    final geo = '${image.width}x${image.height} '
+        'Y(stride $yRowStride, ${planes[0].bytes.length}B, px ${planes[0].bytesPerPixel}) '
+        'U(stride $uRowStride, ${planes[1].bytes.length}B, px ${planes[1].bytesPerPixel}) '
+        'V(stride $vRowStride, ${planes[2].bytes.length}B)';
+    if (geo == _loggedGeometry) return;
+    _loggedGeometry = geo;
+    AppLog.instance.log('Frame geometry: $geo');
   }
 
   /// Bilinear sampling of a byte-valued plane at fractional coordinates
