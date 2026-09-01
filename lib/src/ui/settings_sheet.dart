@@ -82,6 +82,49 @@ class SettingsSheet extends StatelessWidget {
                 : (controller.cameraError ?? 'Starting…'),
           ),
           const SizedBox(height: 8),
+          // Recognition settings (Task 1).
+          const Text(
+            'Recognition',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              const Text(
+                'Acceptance threshold',
+                style: TextStyle(fontSize: 13, color: Colors.white54),
+              ),
+              const Spacer(),
+              Text(controller.threshold.toStringAsFixed(2),
+                  style: const TextStyle(
+                      fontSize: 13,
+                      color: Colors.white70,
+                      fontFeatures: [FontFeature.tabularFigures()])),
+            ],
+          ),
+          Slider(
+            min: 0.10,
+            max: 0.90,
+            divisions: 16, // step 0.05
+            value: controller.threshold,
+            onChanged: (v) => controller.setThreshold(v),
+            onChangeEnd: (_) => controller.commitThreshold(),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            visualDensity: VisualDensity.compact,
+            title: const Text(
+              'Save window images',
+              style: TextStyle(fontSize: 14),
+            ),
+            subtitle: const Text(
+              'PNG contact sheet per window (keep newest 50)',
+              style: TextStyle(fontSize: 11, color: Colors.white38),
+            ),
+            value: controller.saveWindowImages,
+            onChanged: (v) => controller.setSaveWindowImages(v),
+          ),
+          const SizedBox(height: 8),
           // Log header + actions.
           Row(
             children: [

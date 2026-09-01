@@ -30,7 +30,11 @@ class InferenceEngine {
   /// From `easy_sign/configs/config.json`.
   static const double defaultThreshold = 0.5;
 
-  final double threshold;
+  /// Acceptance threshold applied per prediction. The controller keeps this
+  /// in sync with the settings slider (Task 1); the load line reports the
+  /// value in effect at load time, and every window log line reports the
+  /// live value.
+  double threshold;
 
   InferenceEngine({double? threshold})
       : threshold = threshold ?? defaultThreshold;
@@ -60,6 +64,7 @@ class InferenceEngine {
   /// optional benchmark toggle, not a requirement.
   Future<void> load({bool useNnapi = false}) async {
     if (isLoaded) return;
+    final sw = Stopwatch()..start();
 
     final wantNnapi = useNnapi && _isAndroid;
     if (useNnapi && !wantNnapi) {
@@ -82,8 +87,9 @@ class InferenceEngine {
     final modelData = await rootBundle.load(modelAsset);
     final modelBuffer = modelData.buffer.asUint8List(
         modelData.offsetInBytes, modelData.lengthInBytes);
-    AppLog.instance.log('Loading model (${modelBuffer.lengthInBytes} bytes, '
-        '${wantNnapi ? 'NNAPI' : 'CPU'} EP)…');
+    final ep = wantNnapi ? 'NNAPI' : 'CPU';
+    AppLog.instance.log('Loading model ($modelAsset, '
+        '${modelBuffer.lengthInBytes} bytes, $ep EP)…');
 
     // CreateSessionFromArray copies what it needs from the options object,
     // so options stays app-owned and must be released on a failed build.
@@ -103,9 +109,18 @@ class InferenceEngine {
 
     final labelText = await rootBundle.loadString(labelsAsset);
     _labels = LabelMap.parse(labelText);
+    sw.stop();
 
-    AppLog.instance.log('InferenceEngine loaded: input=$_inputName '
-        'output=$_outputName labels=${_labels.length} nnapi=$wantNnapi');
+    // Launch params in one line (Task 1): source + size, EP, graph-opt,
+    // window size, input shape, threshold — the user's only window into
+    // model state.
+    AppLog.instance.log('Model loaded: source=$modelAsset '
+        '(${modelBuffer.lengthInBytes} bytes), EP=$ep, '
+        'graph-opt=ALL, window=$windowSize, '
+        'shape=[1,$channels,$windowSize,$inputHeight,$inputWidth], '
+        'threshold=${threshold.toStringAsFixed(2)}, '
+        'labels=${_labels.length}, input=$_inputName, output=$_outputName, '
+        'load=${sw.elapsedMilliseconds} ms');
   }
 
   static bool get _isAndroid {
@@ -122,8 +137,9 @@ class InferenceEngine {
   /// [frames] must contain exactly [windowSize] RGB frames of
   /// [inputWidth]x[inputHeight] (row-major, 3 bytes/pixel).
   ///
-  /// Returns null when no gesture passed the confidence threshold.
-  Future<GestureResult?> predict(List<Uint8List> frames) async {
+  /// Returns the raw window outcome: the best class and its confidence,
+  /// with [WindowPrediction.passed] false when no class met the threshold.
+  Future<WindowPrediction> predict(List<Uint8List> frames) async {
     final session = _session;
     final inputName = _inputName;
     if (session == null || inputName == null) {
@@ -144,11 +160,21 @@ class InferenceEngine {
       );
       final first = outputs?[0];
       final value = first?.value;
-      if (value == null) return null;
+      if (value == null) {
+        // No output tensor (abnormal): treat as a below-threshold window,
+        // mirroring the old null-return behavior.
+        return const WindowPrediction(label: '', confidence: 0, passed: false);
+      }
 
       // Output is a [1, numClasses] float tensor -> List<List<double>>.
       final logits = (value as List<List<double>>).first;
-      return decide(logits, _labels, threshold: threshold);
+      final best = bestClass(logits, _labels);
+      return WindowPrediction(
+        label: best.label,
+        confidence: best.confidence,
+        // Strict `>=`: `decide` returns null only when best < threshold.
+        passed: best.confidence >= threshold,
+      );
     } finally {
       tensor.release();
       runOptions.release();

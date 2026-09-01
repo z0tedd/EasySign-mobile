@@ -14,3 +14,30 @@ class GestureResult {
   @override
   String toString() => 'GestureResult($label, $confidence)';
 }
+
+/// Raw outcome of one completed 32-frame window: the best class and its
+/// confidence, plus whether it passed the acceptance threshold.
+///
+/// This is the model result *before* the `"no"`-label/dedupe filtering the
+/// controller applies, so every window (OK / below-threshold) can report
+/// what the model actually saw (Task 1 window log).
+class WindowPrediction {
+  const WindowPrediction({
+    required this.label,
+    required this.confidence,
+    required this.passed,
+  });
+
+  /// Best class label (may be `''` or the special `"no"` label).
+  final String label;
+
+  /// Best-class softmax confidence in `[0, 1]`.
+  final double confidence;
+
+  /// True when [confidence] met the threshold (strict `>=`, mirroring
+  /// `decide`'s `best < threshold -> null`).
+  final bool passed;
+
+  /// The accepted gesture, when [passed].
+  GestureResult get result => GestureResult(label, confidence);
+}

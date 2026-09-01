@@ -89,4 +89,38 @@ void main() {
       expect(r!.label, '');
     });
   });
+
+  group('bestClass', () {
+    final labels = LabelMap.parse('0\ta\n1\tb\n2\tc\n');
+
+    test('returns argmax index, label and probability', () {
+      final best = bestClass([0.1, 3.0, 0.2], labels);
+      expect(best.index, 1);
+      expect(best.label, 'b');
+      expect(best.confidence, greaterThan(0.5));
+    });
+
+    test('returns the below-threshold best for near-uniform logits', () {
+      final best = bestClass([1.0, 1.05, 1.0], labels);
+      expect(best.label, 'b');
+      expect(best.confidence, greaterThan(0.3));
+      expect(best.confidence, lessThan(0.5));
+    });
+
+    test('missing label index maps to empty string', () {
+      final best = bestClass([0.0, 10.0, 0.0], LabelMap.parse('0\ta\n'));
+      expect(best.label, '');
+      expect(best.index, 1);
+    });
+
+    test('decide and bestClass agree at the threshold boundary', () {
+      // Two equal logits -> 0.5 confidence, which passes (strict <).
+      final logits = [0.0, 0.0];
+      final r = decide(logits, labels);
+      final best = bestClass(logits, labels);
+      expect(r, isNotNull);
+      expect(r!.confidence, closeTo(best.confidence, 1e-12));
+      expect(r.label, best.label);
+    });
+  });
 }

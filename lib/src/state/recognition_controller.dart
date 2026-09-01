@@ -8,8 +8,10 @@ import 'package:permission_handler/permission_handler.dart';
 import '../inference/gesture_result.dart';
 import '../inference/inference_engine.dart';
 import '../log/app_log.dart';
+import '../log/window_log.dart';
 import '../pipeline/frame_converter.dart';
 import '../pipeline/frame_ring_buffer.dart';
+import '../pipeline/window_dump.dart';
 
 /// Orchestrates camera, frame pipeline, inference engine and recognition
 /// state; the single source of truth exposed to the UI via `provider`.
@@ -50,6 +52,11 @@ class RecognitionController extends ChangeNotifier {
   final List<String> _recent = <String>[];
   String _transcript = '';
 
+  // Task 1: instrumented window logging + recognition settings.
+  int _windowId = 0;
+  double _threshold = InferenceEngine.defaultThreshold;
+  bool _saveWindowImages = false;
+
   // ---------------------------------------------------------------- getters
   bool get modelLoading => _modelLoading;
   bool get modelReady => _engine.isLoaded && _modelError == null;
@@ -83,19 +90,26 @@ class RecognitionController extends ChangeNotifier {
   /// Full accepted-gesture text (deduped), space-joined.
   String get transcript => _transcript;
 
+  /// Last completed window id (1-based; resets when recognition starts).
+  int get windowId => _windowId;
+
+  /// Acceptance threshold in effect for the next prediction (settings
+  /// slider, Task 1).
+  double get threshold => _threshold;
+
+  /// Whether every completed window is also dumped as a PNG contact sheet.
+  bool get saveWindowImages => _saveWindowImages;
+
   // ------------------------------------------------------------------ model
   Future<void> loadModel({bool useNnapi = false}) async {
     if (_modelLoading || _engine.isLoaded) return;
     _modelLoading = true;
     _modelError = null;
     notifyListeners();
-    final sw = Stopwatch()..start();
-    var loaded = false;
     var onNnapi = false;
     try {
       try {
         await _engine.load(useNnapi: useNnapi);
-        loaded = true;
         onNnapi = useNnapi;
       } catch (e) {
         if (useNnapi) {
@@ -106,7 +120,6 @@ class RecognitionController extends ChangeNotifier {
           AppLog.instance.log('NNAPI EP load failed, falling back to CPU: $e');
           try {
             await _engine.load(useNnapi: false);
-            loaded = true;
           } catch (e2) {
             AppLog.instance.log('CPU EP load also failed: $e2');
           }
@@ -118,13 +131,9 @@ class RecognitionController extends ChangeNotifier {
       _modelError = _friendlyModelError(e);
       AppLog.instance.log('Model load failed: $e');
     }
-    sw.stop();
     _nnapi = onNnapi;
-    if (loaded) {
-      AppLog.instance.log('Model loaded (${_engine.labelCount} labels, '
-          '${onNnapi ? 'NNAPI' : 'CPU'} EP, '
-          '${sw.elapsedMilliseconds} ms)');
-    }
+    // Success is logged by the engine itself as the single "Model loaded"
+    // line (source, size, EP, graph-opt, window, shape, threshold, ms).
     _modelLoading = false;
     notifyListeners();
   }
@@ -240,6 +249,7 @@ class RecognitionController extends ChangeNotifier {
     _recognitionActive = !_recognitionActive;
     if (_recognitionActive) {
       _buffer.clear();
+      _windowId = 0; // new session: window ids restart from 1
       await _startImageStream();
     } else {
       if (controller.value.isStreamingImages) {
@@ -280,28 +290,34 @@ class RecognitionController extends ChangeNotifier {
   Future<void> _runInference() async {
     _inferenceInFlight = true;
     final frames = _buffer.peekAll();
+    final bytes = frames.map((f) => f.bytes).toList();
     final sw = Stopwatch()..start();
-    GestureResult? result;
+    WindowPrediction? prediction;
     String? error;
     try {
-      result = await _engine.predict(frames);
+      prediction = await _engine.predict(bytes);
     } catch (e) {
       error = '$e';
-      AppLog.instance.log('Inference failed: $e');
     }
     sw.stop();
     _inferenceInFlight = false;
-    _lastInferenceMs = sw.elapsedMicroseconds / 1000.0;
+    final inferenceMs = sw.elapsedMicroseconds / 1000.0;
+    _lastInferenceMs = inferenceMs;
+    final windowId = ++_windowId;
 
+    // Window log marker: empty when the label is accepted, otherwise why
+    // the dedupe/`"no"` rules filtered it out.
+    String marker = '';
     if (error != null) {
       _modelError = error;
       _lastWindowFailed = true;
-    } else if (result != null) {
+    } else if (prediction!.passed) {
       // Success: clear the window (mirrors input_queue.clear()).
       _buffer.clear();
       _lastWindowFailed = false;
+      final result = prediction.result;
       _lastPrediction = result;
-      _acceptGesture(result);
+      marker = _acceptGesture(result);
     } else {
       // Window completed below threshold: failed recognition.
       // The buffer is intentionally NOT cleared (mirrors the Python
@@ -311,21 +327,81 @@ class RecognitionController extends ChangeNotifier {
       _lastPrediction = null;
       HapticFeedback.mediumImpact();
     }
+
+    // Optional input dump: every window (OK/NO/ERROR) when the toggle is
+    // on. Encoded off the UI isolate; a dump failure must not lose the
+    // window log line.
+    String? dumpName;
+    if (_saveWindowImages) {
+      try {
+        dumpName = await WindowDump.writeContactSheet(
+            windowId: windowId, frames: bytes);
+      } catch (e) {
+        AppLog.instance.log('Window image dump failed: $e');
+      }
+    }
+
+    // One line per completed window (Task 1) — success, "no", or error.
+    AppLog.instance.log(formatWindowLog(
+      windowId: windowId,
+      firstFrame: frames.first.ts,
+      lastFrame: frames.last.ts,
+      frameCount: frames.length,
+      inferenceMs: inferenceMs,
+      threshold: _threshold,
+      outcome: error != null
+          ? WindowOutcome.error
+          : prediction!.passed
+              ? WindowOutcome.ok
+              : WindowOutcome.no,
+      label: prediction?.label,
+      confidence: prediction?.confidence,
+      error: error,
+      marker: marker.isEmpty ? null : marker,
+      dumpName: dumpName,
+    ));
     notifyListeners();
   }
 
   /// Python `app.py` dedupe: ignore `"no"`/empty, skip consecutive repeats,
   /// keep the last 5, and grow the transcript.
-  void _acceptGesture(GestureResult result) {
+  ///
+  /// Returns the window-log marker: `''` when the label was accepted,
+  /// otherwise why it was filtered (`no-label` / `deduped` / `empty-label`)
+  /// so the log shows the model *did* fire.
+  String _acceptGesture(GestureResult result) {
     final label = result.label;
-    if (label.isEmpty || label == 'no') return;
-    if (_recent.isNotEmpty && _recent.last == label) return;
+    if (label.isEmpty) return 'empty-label';
+    if (label == 'no') return 'no-label';
+    if (_recent.isNotEmpty && _recent.last == label) return 'deduped';
     _recent.add(label);
     if (_recent.length > _maxRecent) _recent.removeAt(0);
     _transcript =
         _transcript.isEmpty ? label : '$_transcript $label';
     AppLog.instance.log('Gesture accepted: "$label" '
         '(confidence ${result.confidence.toStringAsFixed(2)})');
+    return '';
+  }
+
+  // ------------------------------------------------------- Task 1 settings
+  /// Updates the acceptance threshold while the slider is dragged (applied
+  /// to the engine per prediction). [commitThreshold] logs the final value.
+  void setThreshold(double value) {
+    _threshold = value;
+    _engine.threshold = value;
+    notifyListeners();
+  }
+
+  /// Logs the threshold after the slider is released (drag ticks stay
+  /// silent so the log is not flooded with intermediate values).
+  void commitThreshold() {
+    AppLog.instance.log('Threshold set to ${_threshold.toStringAsFixed(2)}');
+  }
+
+  /// Toggles per-window input-image dumps (settings sheet, default off).
+  void setSaveWindowImages(bool value) {
+    _saveWindowImages = value;
+    notifyListeners();
   }
 
   /// Clears transcript + recent gestures (keeps the camera running).

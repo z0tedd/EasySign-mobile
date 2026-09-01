@@ -25,6 +25,35 @@ List<double> softmax(List<double> logits) {
   return out;
 }
 
+/// The highest-probability class of a window: its index, label and softmax
+/// confidence — computed *before* the threshold decision, so a window that
+/// fails the threshold can still report its best guess (Task 1 window log).
+class BestClass {
+  const BestClass(this.index, this.label, this.confidence);
+
+  final int index;
+
+  /// Label text (may be `''` when the index is absent from [LabelMap]).
+  final String label;
+
+  /// Softmax confidence in `[0, 1]`.
+  final double confidence;
+}
+
+/// Softmax argmax over [logits] with its label and probability.
+BestClass bestClass(List<double> logits, LabelMap labels) {
+  final probs = softmax(logits);
+  var arg = 0;
+  var best = -1.0;
+  for (var i = 0; i < probs.length; i++) {
+    if (probs[i] > best) {
+      best = probs[i];
+      arg = i;
+    }
+  }
+  return BestClass(arg, labels.labelFor(arg) ?? '', best);
+}
+
 /// Mirrors the Python pipeline: softmax -> argmax (topk=1) -> threshold.
 ///
 /// Returns null when the max confidence is below [threshold] (the model did
@@ -35,16 +64,7 @@ GestureResult? decide(
   LabelMap labels, {
   double threshold = 0.5,
 }) {
-  final probs = softmax(logits);
-  var arg = 0;
-  var best = -1.0;
-  for (var i = 0; i < probs.length; i++) {
-    if (probs[i] > best) {
-      best = probs[i];
-      arg = i;
-    }
-  }
-  if (best < threshold) return null;
-  final label = labels.labelFor(arg) ?? '';
-  return GestureResult(label, best);
+  final best = bestClass(logits, labels);
+  if (best.confidence < threshold) return null;
+  return GestureResult(best.label, best.confidence);
 }
