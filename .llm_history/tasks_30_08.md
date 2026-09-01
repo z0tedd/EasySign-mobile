@@ -7,27 +7,6 @@ before execution starts — **do not start executing from this file's existence.
 **Source of demand:** `problems.md` at the repo root. It is a **user file: do
 not modify it** (line 1 says so). Its raw notes (Russian) are quoted per task.
 
-```
-### Проблемы:
-#### Плохое логирования:
-- Нет тайминга отслеживания окон window, для того, чтобы по времени можно было сопоставить жест при тестировании.
-- Логирование не включает в себя попытки распознать логи, случаи с распознаванием отсутствия жестов (no), случаи с ошибкой распознования. Я думаю было бы еще круто дампить изображения, которые подаются на вход модели во время попытки распознать.
-- В логах не написаны параметры запуска модели(threshold и т.д.)
-
-#### Инференс:
-- Инференс на CPU не очень работает(>1c на распознавания жестового окна)
-- От поддержки NNAPI стоит отказаться, так как большинство телефонов его не поддерживает.
-
-### Что нужно попробовать:
-- Дополнить приложение выбором других моделей из onnx весов или torchscript
-- Добавить возможность вынести инференс на удаленный сервер
-
-### С чем нужно разобратся?
-- Куда загружаются веса модели и как хранятся?
-- Как работает инференс движка?
-- Какие начальные параметры запуска?
-```
-
 Translation: bad logging (no per-window timing to correlate gestures by time;
 attempts / "no" / error cases not logged; nice to have input-image dumps; model
 launch params like threshold not in logs); CPU inference is slow (>1 s per
