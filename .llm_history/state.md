@@ -6,7 +6,7 @@
 
 - `rsl_sign` (id `ru.rsl.rsl_sign`) — RSL (РЖЯ) gesture → text recognizer; Flutter, Android arm64, fully on-device/offline. Target users: deaf/hard-of-hearing (product spec `../context/diplom.md`). Port of the Python reference `../easy_sign/`.
 - Dir: `/home/z0tedd/Documents/graduate-diplom/draft-dart-app`. Host: Arch Linux; no device attached to the dev machine (test devices so far: Pixel 8 Pro, OPPO A5 2020).
-- Git: branch `main`, 5 commits, clean tree (verified 31.08).
+- Git: branch `main`; Task 1 landed `ab0daca` (31.08); Task 2 (CPU perf) landed in the next commit (PR pending).
 
 ## Toolchain & build pins (why → decisions.md)
 
@@ -18,9 +18,9 @@ Flutter 3.44.4 / Dart 3.12.2 · AGP 9.0.1 · Kotlin 2.3.20 · Gradle 9.1.0 wrapp
 camera (front/back, ResolutionPreset.medium, YUV_420)     recognition_controller.dart:197
   → YUV→RGB 224×224 single-pass bilinear BT.601, clamped samplers  frame_converter.dart
   → 32-frame ring buffer (FIFO; oldest dropped)               frame_ring_buffer.dart
-  → [1,3,32,224,224] f32 tensor built on UI isolate          inference_engine.dart:159
-  → ORT Run in plugin isolate via runAsync (tensor by ptr)   inference_engine.dart:141
-  → softmax → top-1 → threshold 0.5 → GestureResult?         predict.dart
+  → [1,3,32,224,224] f32 tensor + ORT Run (sync) + decide in a dedicated inference isolate  inference_isolate.dart
+     (session re-attached by address from the UI-side wrapper; Task 2)
+  → window line carries stage breakdown [conv avg, tensor, ort, decide, total]  log/window_log.dart
   → dedupe + "no" filter, haptic on failed window            recognition_controller.dart:312-329
   → transcript + last-5; settings sheet w/ live log          ui/, log/app_log.dart
 ```
@@ -33,12 +33,13 @@ Engine mechanics + launch params: `questions.md`.
 - **Device bugfix rounds 1–2 + observability**: CAMERA permission before enumeration; NNAPI→CPU auto-fallback; FittedBox 0×0 preview fix; 184271-byte truncated-chroma fix (clamped samplers + one-shot geometry log); AppLog (400-line ring + debugPrint/error hooks); settings sheet with live log (Copy all / Clear); OrtSessionOptions/OrtRunOptions leak fixes; label count 1599; KGP warning suppression — `c343024` "third iteration" (2026-08-30).
 - **`problems.md`** added — `7d21972` (2026-08-30) + one-line fix `9654a07`.
 - **`.llm_history/` into VCS** — `f45573a` "upd" (2026-08-31). The dir is now *tracked* (older notes assumed it was ignored); its inner `.gitignore` is 1 byte and ignores nothing.
-- **`tasks_30_08.md` tasks 1–5** (window logging / CPU perf / drop NNAPI / model choice / remote inference): **not landed as of 31.08** — verified: `grep -rni nnapi lib/` still hits, no `formatWindowLog`/`windowId`, no backend abstraction, no `server/`.
+- **Task 1: instrumented recognition logging** — `formatWindowLog` (single owner of the window line), window ids, threshold slider, per-window PNG dumps, perf badge — `ab0daca` (31.08).
+- **`tasks_30_08.md` tasks 2–5** (CPU perf / drop NNAPI / model choice / remote inference): tasks 3–5 not landed — verified: `grep -rni nnapi lib/` still hits, no backend abstraction, no `server/`. **Task 2 landed**: stage breakdown `[conv avg, tensor, ort, decide, total]` on the window line; dedicated inference isolate, option (a); ORT constants `intraOpThreads`/`cpuUseArena`/`useXnnpack`; CI workflow; on-device numbers pending human pass.
 - Original handoff step 6 (device testing): rounds 1–2 device-confirmed; **re-test still pending** (open items below).
 
 ## Verified 2026-08-31
 
-- `flutter analyze`: no issues. `flutter test`: **34/34** (5 files: app_log 8, frame_converter 10, ring buffer 4, inference 11, widget 1).
+- `flutter analyze`: no issues. `flutter test`: **66/66** (Task 1 + Task 2 files: app_log, frame_converter, ring buffer, inference, input_tensor, conv_cost_tracker, window_log, widget).
 - Assets byte-identical to `../easy_sign/` originals: `S3D.onnx` 38,759,623 B, label file 1599 lines (idx 0..1598).
 - Release APK on disk: `build/app/outputs/flutter-apk/app-release.apk` **80,903,229 B** (built 2026-08-25) — matches current code; the only build-relevant file changed since is `android/gradle.properties` (08-28 KGP warning suppression, behaviour-neutral).
 

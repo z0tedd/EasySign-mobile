@@ -116,4 +116,129 @@ void main() {
       );
     });
   });
+
+  group('formatStageBreakdown (Task 2)', () {
+    test('full breakdown is formatted with one-decimal and integer ms', () {
+      expect(
+        formatStageBreakdown(
+          convAvgMs: 11.76,
+          tensorMs: 47.2,
+          ortMs: 1049.4,
+          decideMs: 0.34,
+          totalMs: 1522.9,
+        ),
+        '[conv=11.8 avg, tensor=47, ort=1049, decide=0.3, total=1523]',
+      );
+    });
+
+    test('null fields are omitted', () {
+      expect(
+        formatStageBreakdown(convAvgMs: 1.0, totalMs: 500.4),
+        '[conv=1.0 avg, total=500]',
+      );
+      expect(formatStageBreakdown(ortMs: 12.3), '[ort=12]');
+    });
+
+    test('nothing measured -> empty string', () {
+      expect(formatStageBreakdown(), '');
+    });
+  });
+
+  group('window line with stages (Task 2)', () {
+    // 14:02:11.310 -> 14:02:12.204: an 894 ms span.
+    final t1 = DateTime(2026, 8, 30, 14, 2, 11, 310);
+    final t2 = DateTime(2026, 8, 30, 14, 2, 12, 204);
+
+    test('stages are appended after infer= and before the status', () {
+      expect(
+        formatWindowLog(
+          windowId: 15,
+          firstFrame: t1,
+          lastFrame: t2,
+          frameCount: 32,
+          inferenceMs: 1102.4,
+          threshold: 0.5,
+          outcome: WindowOutcome.ok,
+          label: 'привет',
+          confidence: 0.974,
+          stages: formatStageBreakdown(
+            convAvgMs: 11.76,
+            tensorMs: 47.2,
+            ortMs: 1049.4,
+            decideMs: 0.34,
+            totalMs: 1522.9,
+          ),
+        ),
+        'Window #15 frames 14:02:11.310→14:02:12.204 (894 ms, 32f) '
+            'infer=1102 ms '
+            '[conv=11.8 avg, tensor=47, ort=1049, decide=0.3, total=1523] '
+            'OK "привет" 97.4% (thr 0.50)',
+      );
+    });
+
+    test('stages coexist with marker and dump name', () {
+      expect(
+        formatWindowLog(
+          windowId: 16,
+          firstFrame: t1,
+          lastFrame: t2,
+          frameCount: 32,
+          inferenceMs: 900,
+          threshold: 0.5,
+          outcome: WindowOutcome.no,
+          label: 'нога',
+          confidence: 0.31,
+          stages: formatStageBreakdown(
+            convAvgMs: 9.2,
+            tensorMs: 41.0,
+            ortMs: 850.0,
+            decideMs: 0.2,
+            totalMs: 1300.0,
+          ),
+          dumpName: 'window_0016.png',
+        ),
+        'Window #16 frames 14:02:11.310→14:02:12.204 (894 ms, 32f) '
+            'infer=900 ms '
+            '[conv=9.2 avg, tensor=41, ort=850, decide=0.2, total=1300] '
+            'NO best="нога" 31.0% < 0.50 dump=window_0016.png',
+      );
+    });
+
+    test('error window reports only the measured stages', () {
+      expect(
+        formatWindowLog(
+          windowId: 17,
+          firstFrame: t1,
+          lastFrame: t2,
+          frameCount: 32,
+          inferenceMs: 23,
+          threshold: 0.5,
+          outcome: WindowOutcome.error,
+          error: 'OrtStatus: code=1',
+          stages: formatStageBreakdown(convAvgMs: 11.0, totalMs: 800.0),
+        ),
+        'Window #17 frames 14:02:11.310→14:02:12.204 (894 ms, 32f) '
+            'infer=23 ms [conv=11.0 avg, total=800] '
+            'ERROR OrtStatus: code=1',
+      );
+    });
+
+    test('line without stages is unchanged (Task 1 format)', () {
+      expect(
+        formatWindowLog(
+          windowId: 18,
+          firstFrame: t1,
+          lastFrame: t2,
+          frameCount: 32,
+          inferenceMs: 10,
+          threshold: 0.5,
+          outcome: WindowOutcome.ok,
+          label: 'a',
+          confidence: 0.9,
+        ),
+        'Window #18 frames 14:02:11.310→14:02:12.204 (894 ms, 32f) '
+            'infer=10 ms OK "a" 90.0% (thr 0.50)',
+      );
+    });
+  });
 }
