@@ -9,6 +9,7 @@ import '../inference/gesture_result.dart';
 import '../inference/inference_engine.dart';
 import '../log/app_log.dart';
 import '../log/window_log.dart';
+import '../pipeline/conv_cost_tracker.dart';
 import '../pipeline/frame_converter.dart';
 import '../pipeline/frame_ring_buffer.dart';
 import '../pipeline/window_dump.dart';
@@ -56,6 +57,12 @@ class RecognitionController extends ChangeNotifier {
   int _windowId = 0;
   double _threshold = InferenceEngine.defaultThreshold;
   bool _saveWindowImages = false;
+
+  // Task 2: rolling average of the last 32 YUV→RGB conversion costs —
+  // the `conv=` field of the window line. Per-frame logging stays off
+  // (spec); only the window line reports it.
+  final ConvCostTracker _convCosts =
+      ConvCostTracker(InferenceEngine.windowSize);
 
   // ---------------------------------------------------------------- getters
   bool get modelLoading => _modelLoading;
@@ -250,6 +257,7 @@ class RecognitionController extends ChangeNotifier {
     if (_recognitionActive) {
       _buffer.clear();
       _windowId = 0; // new session: window ids restart from 1
+      _convCosts.reset(); // new session: conv average starts fresh
       await _startImageStream();
     } else {
       if (controller.value.isStreamingImages) {
@@ -267,6 +275,7 @@ class RecognitionController extends ChangeNotifier {
 
   void _onImageAvailable(CameraImage image) {
     if (!_recognitionActive) return;
+    final convSw = Stopwatch()..start();
     Uint8List frame;
     try {
       frame = FrameConverter.yuv420ToRgb(image);
@@ -281,6 +290,10 @@ class RecognitionController extends ChangeNotifier {
       return;
     }
     _convFailCount = 0;
+    convSw.stop();
+    // Task 2: record this frame's conversion cost (only successful frames
+    // are buffered, so the average tracks the window's frames).
+    _convCosts.add(convSw.elapsedMicroseconds / 1000.0);
     _buffer.add(frame);
     if (_buffer.isFull && !_inferenceInFlight) {
       unawaited(_runInference());
@@ -304,6 +317,22 @@ class RecognitionController extends ChangeNotifier {
     final inferenceMs = sw.elapsedMicroseconds / 1000.0;
     _lastInferenceMs = inferenceMs;
     final windowId = ++_windowId;
+
+    // Task 2 stage breakdown for the window line. `total` is defined as
+    // first frame of the window entering the buffer -> decision (the spec's
+    // end-to-end definition; it includes filling the remaining 31 frames
+    // plus the whole inference, and is the number to compare against the
+    // pre-Task-2 >1000 ms baseline). `conv` is the rolling average over the
+    // last 32 conversions; the rest come from the inference isolate.
+    final totalMs =
+        DateTime.now().difference(frames.first.ts).inMilliseconds.toDouble();
+    final stages = formatStageBreakdown(
+      convAvgMs: _convCosts.averageMs(),
+      tensorMs: prediction?.tensorMs,
+      ortMs: prediction?.ortMs,
+      decideMs: prediction?.decideMs,
+      totalMs: totalMs,
+    );
 
     // Window log marker: empty when the label is accepted, otherwise why
     // the dedupe/`"no"` rules filtered it out.
@@ -359,6 +388,7 @@ class RecognitionController extends ChangeNotifier {
       error: error,
       marker: marker.isEmpty ? null : marker,
       dumpName: dumpName,
+      stages: stages,
     ));
     notifyListeners();
   }

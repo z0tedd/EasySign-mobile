@@ -17,8 +17,9 @@ enum WindowOutcome { ok, no, error }
 /// [marker] is appended for OK windows whose label is later filtered by the
 /// dedupe / `"no"` rules (e.g. `deduped`, `no-label`) so the model is seen to
 /// have fired. [dumpName] (e.g. `window_0012.png`) is appended when an input
-/// contact sheet was saved. Later tasks append stage fields to this same line
-/// — keep this the single owner of the format.
+/// contact sheet was saved. [stages] (Task 2, see [formatStageBreakdown]) is
+/// appended right after the `infer=` field. Keep this the single owner of
+/// the format — later tasks append fields here, not at call sites.
 String formatWindowLog({
   required int windowId,
   required DateTime firstFrame,
@@ -32,11 +33,15 @@ String formatWindowLog({
   String? error,
   String? marker,
   String? dumpName,
+  String? stages,
 }) {
   final span = lastFrame.difference(firstFrame).inMilliseconds;
-  final head = 'Window #$windowId frames ${_fmtTime(firstFrame)}→'
+  var head = 'Window #$windowId frames ${_fmtTime(firstFrame)}→'
       '${_fmtTime(lastFrame)} ($span ms, ${frameCount}f) '
       'infer=${inferenceMs.round()} ms';
+  if (stages != null && stages.isNotEmpty) {
+    head = '$head $stages';
+  }
 
   final String status;
   switch (outcome) {
@@ -54,6 +59,46 @@ String formatWindowLog({
   if (marker != null && marker.isNotEmpty) line = '$line $marker';
   if (dumpName != null && dumpName.isNotEmpty) line = '$line dump=$dumpName';
   return line;
+}
+
+/// Task 2 per-window stage breakdown, appended to the window line after the
+/// `infer=` field:
+///
+/// ```
+/// [conv=11.8 avg, tensor=47, ort=1049, decide=0.3, total=1523]
+/// ```
+///
+/// Fields (all ms):
+///  - `conv`   — YUV→RGB cost, rolling average over the last 32 frames
+///               (UI isolate; ~1 decimal, `avg` marks it as an average)
+///  - `tensor` — float tensor build + native `OrtValueTensor` copy
+///               (inference isolate)
+///  - `ort`    — the ONNX Runtime `Run` span (inference isolate)
+///  - `decide` — softmax + argmax + threshold (inference isolate, ≈0)
+///  - `total`  — from the first frame of the window entering the buffer to
+///               the decision (includes filling the remaining 31 frames and
+///               the full inference; the end-to-end number to beat the
+///               >1000 ms baseline)
+///
+/// Null fields are omitted (e.g. an error window reports only what was
+/// measured). Returns `''` when nothing was measured.
+String formatStageBreakdown({
+  double? convAvgMs,
+  double? tensorMs,
+  double? ortMs,
+  double? decideMs,
+  double? totalMs,
+}) {
+  final parts = <String>[];
+  if (convAvgMs != null) {
+    parts.add('conv=${convAvgMs.toStringAsFixed(1)} avg');
+  }
+  if (tensorMs != null) parts.add('tensor=${tensorMs.round()}');
+  if (ortMs != null) parts.add('ort=${ortMs.round()}');
+  if (decideMs != null) parts.add('decide=${decideMs.toStringAsFixed(1)}');
+  if (totalMs != null) parts.add('total=${totalMs.round()}');
+  if (parts.isEmpty) return '';
+  return '[${parts.join(', ')}]';
 }
 
 /// `HH:MM:SS.mmm` local time.

@@ -26,6 +26,9 @@ class WindowPrediction {
     required this.label,
     required this.confidence,
     required this.passed,
+    this.tensorMs,
+    this.ortMs,
+    this.decideMs,
   });
 
   /// Best class label (may be `''` or the special `"no"` label).
@@ -40,4 +43,10 @@ class WindowPrediction {
 
   /// The accepted gesture, when [passed].
   GestureResult get result => GestureResult(label, confidence);
+
+  /// Task 2 stage timings (ms), reported by the inference isolate; `null`
+  /// when the window did not run to completion (error path).
+  final double? tensorMs;
+  final double? ortMs;
+  final double? decideMs;
 }
